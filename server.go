@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -603,7 +604,7 @@ func (s *Server) Terminate(ctx context.Context, g auth.Grant, subject string) (i
 	s.mu.RUnlock()
 
 	for _, c := range doomed {
-		if err := c.Terminate(ctx); err != nil {
+		if err := s.terminate(ctx, c, causeTerminated); err != nil {
 			s.log.WarnContext(ctx, "joaju: terminating a socket failed",
 				slog.String("socket", string(c.ID())), slog.Any("error", err))
 		}
@@ -637,8 +638,75 @@ func (s *Server) Close(ctx context.Context) {
 	s.mu.RUnlock()
 
 	for _, c := range doomed {
-		_ = c.Terminate(ctx)
+		_ = s.terminate(ctx, c, causeShutdown)
 	}
+}
+
+// ReasonProtocol is the [Protocol] refusing the socket, as
+// [Observer.ConnectionClosed] receives it.
+//
+// It sits here rather than beside the other reasons because it is the one a
+// [Server] decides about the frame layer: [Protocol.Open] answered an error, so
+// the socket was authorized and never established.
+const ReasonProtocol = "protocol"
+
+// closeCause is why one socket is ending.
+//
+// The reason an Observer is told and the code the client is sent travel
+// together, and the reason is also the close frame's text -- so a log and a
+// browser's console cannot name different causes for the same socket. That
+// pairing is the whole of the type: a close code alone groups several causes
+// into one number, and there is no code in the RFC that means "the peer stopped
+// answering" or "this tenant is full".
+type closeCause struct {
+	reason string
+	code   int
+}
+
+// The causes a socket can end with, one per path that ends one.
+//
+// Only the codes RFC 6455 defines are used. The 4000-4999 range is the
+// application's, and an application here is a wire format: what the Pusher
+// protocol says about a refusal it says in a frame of its own, through
+// [Protocol.Refuse], and a server that also minted 4004 would be a second
+// answer to the same question.
+var (
+	causeClient     = closeCause{reason: ReasonClient, code: ws.CloseNormalClosure}
+	causeTimeout    = closeCause{reason: ReasonTimeout, code: ws.CloseGoingAway}
+	causeTerminated = closeCause{reason: ReasonTerminated, code: ws.ClosePolicyViolation}
+	causeShutdown   = closeCause{reason: ReasonShutdown, code: ws.CloseGoingAway}
+	causeLimit      = closeCause{reason: ReasonLimit, code: ws.ClosePolicyViolation}
+	causeProtocol   = closeCause{reason: ReasonProtocol, code: ws.CloseInternalServerErr}
+)
+
+// terminate closes one socket and says why.
+//
+// A [Sink] this package did not build is closed without a cause: the cause
+// rides on the writer this server started, and an application that supplied its
+// own sink owns what that one writes.
+func (s *Server) terminate(ctx context.Context, conn *Connection, cause closeCause) error {
+	if k, ok := conn.sink.(*sink); ok {
+		k.closeBecause(cause)
+	}
+
+	return conn.Terminate(ctx)
+}
+
+// endedAs is the cause a socket ended with: the one already recorded on it if
+// something closed it, and otherwise the one its reader concluded.
+//
+// The recorded cause wins because it is the more specific of the two. A socket
+// this server terminated ends with a read that fails like any other, and a
+// reader that reported what it saw would call every shutdown a client hanging
+// up.
+func endedAs(conn *Connection, read closeCause) closeCause {
+	if k, ok := conn.sink.(*sink); ok {
+		if cause, closed := k.ended(); closed {
+			return cause
+		}
+	}
+
+	return read
 }
 
 // handleSocket is GET /app/{appKey}: the socket itself.
@@ -754,21 +822,28 @@ func (s *Server) read(r *http.Request, conn *Connection, socket *ws.Conn) {
 			s.log.InfoContext(ctx, "joaju: the refused socket was closed without being told why",
 				slog.String("socket", string(conn.ID())), slog.Any("error", sendErr))
 		}
-		s.observer.ConnectionClosed(ctx, conn.ID(), conn.Tenant(), ReasonLimit)
-		_ = conn.Terminate(closing)
+		s.observer.ConnectionClosed(ctx, conn.ID(), conn.Tenant(), causeLimit.reason)
+		_ = s.terminate(closing, conn, causeLimit)
 		return
 	}
 	s.observer.ConnectionOpened(ctx, conn.ID(), conn.Tenant())
+
+	// What the reader concluded, which is what the socket ended of. Something
+	// that closed the socket from elsewhere -- a shutdown, a terminate, a queue
+	// that filled -- has already recorded its own, and that one wins.
+	read := causeClient
 	defer func() {
 		s.unregister(conn)
-		s.observer.ConnectionClosed(ctx, conn.ID(), conn.Tenant(), ReasonClient)
+		cause := endedAs(conn, read)
+		s.observer.ConnectionClosed(ctx, conn.ID(), conn.Tenant(), cause.reason)
 		s.protocol.Close(ctx, conn)
-		_ = conn.Terminate(context.WithoutCancel(ctx))
+		_ = s.terminate(context.WithoutCancel(ctx), conn, cause)
 	}()
 
 	if err := s.protocol.Open(ctx, conn); err != nil {
 		s.log.WarnContext(ctx, "joaju: the connection was dropped before it was established",
 			slog.String("socket", string(conn.ID())), slog.Any("error", err))
+		read = causeProtocol
 		return
 	}
 
@@ -790,6 +865,13 @@ func (s *Server) read(r *http.Request, conn *Connection, socket *ws.Conn) {
 	for {
 		kind, message, err := socket.ReadMessage()
 		if err != nil {
+			// The read deadline is what prunes a client that is gone, so the
+			// deadline expiring is not the client hanging up: nothing was
+			// heard, which is a different thing to tell an operator and a
+			// different thing to tell whatever dials again.
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				read = causeTimeout
+			}
 			if ws.IsUnexpectedClose(err, ws.CloseNormalClosure, ws.CloseGoingAway) {
 				s.log.InfoContext(ctx, "joaju: the socket ended",
 					slog.String("socket", string(conn.ID())), slog.Any("error", err))
@@ -903,10 +985,14 @@ func newSocketID() (SocketID, error) {
 // many callers as it has subscribers. Every one of them queues; one goroutine
 // writes.
 type sink struct {
-	conn         *ws.Conn
-	out          chan []byte
-	done         chan struct{}
-	once         sync.Once
+	conn *ws.Conn
+	out  chan []byte
+	done chan struct{}
+	once sync.Once
+	// cause is why this socket ended. It is written inside once, before done
+	// is closed, and read only after done is closed -- so the goroutine that
+	// puts it in the close frame never races the one that decided it.
+	cause        closeCause
 	writeTimeout time.Duration
 	pingInterval time.Duration
 }
@@ -958,8 +1044,34 @@ func (k *sink) Terminate(context.Context) error {
 	return nil
 }
 
+// close ends the socket with no cause of its own, which is the transport
+// failing: a write that did not go through, or a client that hung up.
 func (k *sink) close() {
-	k.once.Do(func() { close(k.done) })
+	k.closeBecause(causeClient)
+}
+
+// closeBecause ends the socket and records why, so that the writer can name the
+// cause in the close frame and the reader can report the same one.
+//
+// The first cause wins. A socket ends once, and a second caller finding it
+// already closed is the ordinary case rather than an error: a server shutting
+// down and a read loop that has just ended reach here together.
+func (k *sink) closeBecause(cause closeCause) {
+	k.once.Do(func() {
+		k.cause = cause
+		close(k.done)
+	})
+}
+
+// ended answers the cause this socket was closed with, and whether it was
+// closed at all.
+func (k *sink) ended() (closeCause, bool) {
+	select {
+	case <-k.done:
+		return k.cause, true
+	default:
+		return closeCause{}, false
+	}
 }
 
 // write is the one goroutine that writes to this socket.
@@ -998,9 +1110,10 @@ func (k *sink) write() {
 			// A close frame first, so the client is told rather than left to
 			// find out from a reset. Whether it arrives is not worth waiting
 			// on: the socket is closed either way by the deferred Close.
+			cause, _ := k.ended()
 			_ = k.conn.SetWriteDeadline(time.Now().Add(k.writeTimeout))
 			_ = k.conn.WriteMessage(ws.CloseMessage,
-				ws.FormatClose(ws.CloseNormalClosure, ""))
+				ws.FormatClose(cause.code, cause.reason))
 			return
 		}
 	}

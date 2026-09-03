@@ -1422,3 +1422,189 @@ func serverReadText(t *testing.T, conn *ws.Conn) string {
 
 	return string(message)
 }
+
+// serverCloseFrame reads until the peer's close frame and answers what it
+// carried.
+//
+// The frames before it are the ones a refusal writes, and they are not what
+// this reads: a socket refused by the tenant's limit is told 4004 first, and
+// the close is what comes after.
+func serverCloseFrame(t *testing.T, conn *ws.Conn) *ws.CloseError {
+	t.Helper()
+
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, _, err := conn.ReadMessage(); err != nil {
+			var closed *ws.CloseError
+			if !errors.As(err, &closed) {
+				t.Fatalf("the socket ended with %v, want a close frame: it was dropped without being told why", err)
+			}
+
+			return closed
+		}
+	}
+}
+
+// Every way a socket can end names itself twice, and both names agree: the
+// close frame the client reads carries the same word the Observer was told.
+//
+// A close frame that says 1000 whatever happened is a client that cannot tell
+// a shutdown it should dial through from a limit it should back off from, and
+// an Observer told "client" for a socket the server itself closed is an
+// operator reading a graph of the wrong thing.
+func TestTheWayASocketEndedIsNamedToTheClientAndToTheObserverAlike(t *testing.T) {
+	for _, one := range []struct {
+		name   string
+		reason string
+		code   int
+		// serve is where a case that needs a limit, or a Protocol that refuses,
+		// says so before the server is built.
+		serve func(cfg *joaju.ServerConfig)
+		// open answers the socket whose close this case reads.
+		open func(t *testing.T, f *serverFixture) *ws.Conn
+		// end makes it happen, and is nil for the cases the dial itself decided.
+		end func(t *testing.T, f *serverFixture)
+	}{
+		{
+			name:   "the server shutting down",
+			reason: joaju.ReasonShutdown,
+			code:   ws.CloseGoingAway,
+			open:   serverOpenOne,
+			end: func(_ *testing.T, f *serverFixture) {
+				f.server.Close(context.Background())
+			},
+		},
+		{
+			name:   "the subject's connections being terminated",
+			reason: joaju.ReasonTerminated,
+			code:   ws.ClosePolicyViolation,
+			open:   serverOpenOne,
+			end: func(t *testing.T, f *serverFixture) {
+				t.Helper()
+
+				if status, body := f.post(t, "/apps/"+serverAppID+"/users/u1/terminate_connections", ""); status != http.StatusOK {
+					t.Fatalf("terminating the subject's connections answered %d: %s", status, body)
+				}
+			},
+		},
+		{
+			name:   "the tenant already holding as many sockets as it may",
+			reason: joaju.ReasonLimit,
+			code:   ws.ClosePolicyViolation,
+			serve:  func(cfg *joaju.ServerConfig) { cfg.MaxConnections = 1 },
+			open: func(t *testing.T, f *serverFixture) *ws.Conn {
+				t.Helper()
+
+				// The first socket takes the only slot, and reading its frame
+				// is what puts it in the registry before the second dial.
+				held := serverOpenOne(t, f)
+				t.Cleanup(func() { _ = held.Close() })
+
+				return serverDialOne(t, f)
+			},
+		},
+		{
+			name:   "the protocol refusing to open the socket",
+			reason: joaju.ReasonProtocol,
+			code:   ws.CloseInternalServerErr,
+			serve: func(cfg *joaju.ServerConfig) {
+				cfg.Protocol = &serverProtocol{openErr: errors.New("this socket is not wanted")}
+			},
+			// Nothing is written on a socket the Protocol refused to open, so
+			// the close is the first frame there is to read.
+			open: serverDialOne,
+		},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			observer := newServerCloseObserver()
+			cfg := joaju.ServerConfig{Observer: observer}
+			if one.serve != nil {
+				one.serve(&cfg)
+			}
+			f := newServerFixture(t, cfg)
+
+			conn := one.open(t, f)
+			defer func() { _ = conn.Close() }()
+
+			if one.end != nil {
+				one.end(t, f)
+			}
+
+			closed := serverCloseFrame(t, conn)
+			if closed.Code != one.code {
+				t.Fatalf("the close frame carried code %d, want %d", closed.Code, one.code)
+			}
+			if closed.Reason != one.reason {
+				t.Fatalf("the close frame carried %q, want %q", closed.Reason, one.reason)
+			}
+
+			ended := observer.waitForClose(t, one.name)
+			if ended.reason != one.reason {
+				t.Fatalf("the Observer was told %q, want %q", ended.reason, one.reason)
+			}
+			if got := observer.closed(); len(got) != 1 {
+				t.Fatalf("the Observer was told %v, want one close: a socket ends once", got)
+			}
+		})
+	}
+}
+
+// serverDialOne dials the fixture and answers the socket, without reading.
+func serverDialOne(t *testing.T, f *serverFixture) *ws.Conn {
+	t.Helper()
+
+	conn, _, err := f.dial(t, "http://"+f.host(t))
+	if err != nil {
+		t.Fatalf("dialling = %v", err)
+	}
+
+	return conn
+}
+
+// serverOpenOne dials and reads the frame the Protocol writes in Open, so that
+// the socket is registered and serving before anything ends it.
+func serverOpenOne(t *testing.T, f *serverFixture) *ws.Conn {
+	t.Helper()
+
+	conn := serverDialOne(t, f)
+	f.skipOpenFrame(t, conn)
+
+	return conn
+}
+
+// A socket the client closed is the client's, and the ordinary case: nothing
+// else in this file is what happened.
+func TestASocketTheClientHungUpOnIsReportedAsTheClients(t *testing.T) {
+	observer := newServerCloseObserver()
+	f := newServerFixture(t, joaju.ServerConfig{Observer: observer})
+
+	conn := serverOpenOne(t, f)
+	if err := conn.Close(); err != nil {
+		t.Fatalf("closing the socket from the client = %v", err)
+	}
+
+	if ended := observer.waitForClose(t, "the client hung up"); ended.reason != joaju.ReasonClient {
+		t.Fatalf("the Observer was told %q, want %q", ended.reason, joaju.ReasonClient)
+	}
+}
+
+// A socket that says nothing within the pong timeout is gone, whatever its TCP
+// connection still claims, and it is reported as the timeout it was.
+//
+// The client here stops reading, which is what stops it answering the ping: a
+// pong is written by the read, so a client that reads can never time out.
+func TestASocketThatStoppedAnsweringIsReportedAsATimeout(t *testing.T) {
+	observer := newServerCloseObserver()
+	f := newServerFixture(t, joaju.ServerConfig{
+		Observer:     observer,
+		PingInterval: 50 * time.Millisecond,
+		PongTimeout:  150 * time.Millisecond,
+	})
+
+	conn := serverOpenOne(t, f)
+	defer func() { _ = conn.Close() }()
+
+	if ended := observer.waitForClose(t, "the pong timeout ran out"); ended.reason != joaju.ReasonTimeout {
+		t.Fatalf("the Observer was told %q, want %q", ended.reason, joaju.ReasonTimeout)
+	}
+}

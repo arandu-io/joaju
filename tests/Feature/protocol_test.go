@@ -61,13 +61,46 @@ func (p *protocolPolicy) seen() []joaju.Subscription {
 	return append([]joaju.Subscription(nil), p.asked...)
 }
 
-// protocolObserver keeps the two events the protocol announces.
+// protocolObserver keeps the two events the protocol announces, and the reason
+// every socket it saw ended with.
 type protocolObserver struct {
 	joaju.NopObserver
 
 	mu      sync.Mutex
 	created []string
 	removed []string
+	ended   []string
+}
+
+func (o *protocolObserver) ConnectionClosed(_ context.Context, _ joaju.SocketID, _, reason string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.ended = append(o.ended, reason)
+}
+
+func (o *protocolObserver) closes() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	return append([]string(nil), o.ended...)
+}
+
+// waitForClose waits for a socket to be announced as gone, which happens on the
+// reader goroutine of that socket after the client hangs up.
+func (o *protocolObserver) waitForClose(t *testing.T) []string {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ended := o.closes(); len(ended) > 0 {
+			return ended
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatal("no socket was announced as closed")
+
+	return nil
 }
 
 func (o *protocolObserver) ChannelCreated(_ context.Context, name joaju.ChannelName) {
@@ -1190,4 +1223,44 @@ func TestPusherAnnouncesAChannelOnceHoweverManySocketsSubscribe(t *testing.T) {
 	if _, removed := f.observer.counts(); len(removed) != 0 {
 		t.Fatalf("the observer was told of %v removed, want nothing: one of the two sockets is still on it", removed)
 	}
+}
+
+// The close a client sends is reported as the client's, whatever it carries.
+//
+// A close payload is the one thing about the END of its socket that a client
+// controls, so it is the one place where a client could name a cause that is
+// not its own. The reason travels to an Observer and out on the wire, so a
+// client that could put "shutdown" or "limit" there would be writing an
+// operator's graph and another client's close frame.
+//
+// The invariant is the same for every input: exactly one close is announced,
+// and it is the client's. Bytes that are not a legal close frame at all are
+// answered by the transport with 1002, which is still the client having ended
+// its own socket.
+func FuzzTheCloseAClientSendsIsReportedAsTheClients(f *testing.F) {
+	f.Add([]byte(nil))
+	f.Add(ws.FormatClose(ws.CloseNormalClosure, ""))
+	f.Add(ws.FormatClose(ws.CloseGoingAway, joaju.ReasonShutdown))
+	f.Add(ws.FormatClose(ws.ClosePolicyViolation, joaju.ReasonLimit))
+	f.Add(ws.FormatClose(ws.CloseInternalServerErr, joaju.ReasonProtocol))
+	// Half a code, and a code followed by bytes that are not UTF-8: neither is
+	// a close frame the transport will parse.
+	f.Add([]byte{0x03})
+	f.Add([]byte{0x03, 0xe8, 0xff, 0xfe})
+
+	f.Fuzz(func(t *testing.T, payload []byte) {
+		fixture := newProtocolFixture(t, pusher.PusherConfig{})
+		conn, _ := fixture.open(t)
+
+		// A control frame carries at most 125 bytes, so a longer payload is
+		// refused by this client's own writer. The socket is closed either way,
+		// and closing it is what the invariant is about.
+		_ = conn.WriteMessage(ws.CloseMessage, payload)
+		_ = conn.Close()
+
+		ended := fixture.observer.waitForClose(t)
+		if len(ended) != 1 || ended[0] != joaju.ReasonClient {
+			t.Fatalf("the sockets that ended were %v, want one close as %q", ended, joaju.ReasonClient)
+		}
+	})
 }
