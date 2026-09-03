@@ -1432,3 +1432,38 @@ func TestARequestIDCollidesWithNothing(t *testing.T) {
 		t.Fatalf("the request id %q does not name the instance that asked", id)
 	}
 }
+
+// Closing the server stops the fleet subscriptions the server started.
+//
+// [NewServer] is what makes a relay the answering half of the fleet, and the
+// two subscriptions that takes are goroutines the server started rather than
+// the caller. A shutdown that terminated every socket and left them running is
+// a process that does not exit and a Redis connection nothing will ever read
+// from again.
+func TestClosingTheServerStopsTheFleetSubscriptionsItStarted(t *testing.T) {
+	t.Parallel()
+
+	bus := newRelayTestBus()
+	channel := &relayTestChannel{name: relayTestName(t, "acme", "orders")}
+	instance := newFleetTestInstance(t, "instance-one", bus, 50*time.Millisecond, channel)
+
+	questions := MetricsTopic
+	answers := MetricsReplyTopic(instance.relay.ID())
+	waitFor(t, "the fleet's questions to be listened to", func() bool { return bus.listeners(questions) == 1 })
+	waitFor(t, "this instance's answers to be listened to", func() bool { return bus.listeners(answers) == 1 })
+	waitFor(t, "the channel to be listened to", func() bool { return bus.listeners(Topic(channel.name)) == 1 })
+
+	instance.server.Close(context.Background())
+
+	// No wait: Close is what waits. A shutdown that answered before its
+	// subscriptions had stopped would be a shutdown a caller cannot act on.
+	if listening := bus.listeners(questions); listening != 0 {
+		t.Errorf("the fleet's questions still had %d listeners after the server closed", listening)
+	}
+	if listening := bus.listeners(answers); listening != 0 {
+		t.Errorf("this instance's answers still had %d listeners after the server closed", listening)
+	}
+	if listening := bus.listeners(Topic(channel.name)); listening != 0 {
+		t.Errorf("the channel still had %d listeners after the server closed", listening)
+	}
+}

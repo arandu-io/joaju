@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1606,5 +1607,136 @@ func TestASocketThatStoppedAnsweringIsReportedAsATimeout(t *testing.T) {
 
 	if ended := observer.waitForClose(t, "the pong timeout ran out"); ended.reason != joaju.ReasonTimeout {
 		t.Fatalf("the Observer was told %q, want %q", ended.reason, joaju.ReasonTimeout)
+	}
+}
+
+// serverWriters is how many socket writers this process is running, read off
+// the goroutine dump.
+//
+// The writer is the goroutine that puts the close frame on the wire, so
+// counting them is how a test says whether a shutdown finished or merely
+// returned. There is no way to ask the package: the goroutine is the socket's
+// and nothing exported reaches it, which is the same reason a leak here is
+// invisible to anything but a dump.
+func serverWriters() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "joaju.(*sink).write")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// serverWaitForWriters waits until the process is running exactly that many
+// socket writers.
+//
+// A test that counts them has to start from a known number, and the servers of
+// the tests before this one end when their cleanup runs rather than when it
+// returns.
+func serverWaitForWriters(t *testing.T, want int, what string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if serverWriters() == want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	t.Fatalf("%d socket writers are running %s, want %d", serverWriters(), what, want)
+}
+
+// Closing the server waits for the writers it terminated.
+//
+// The close frame goes out on the writing goroutine, so a Close that returned
+// while those were still running would be a graceful shutdown in name only: the
+// process that called it exits next, and the clients it was being polite to get
+// a reset instead of a reason.
+//
+// The wait is bounded by the write timeout, which is what the socket below is
+// stuck on: a client that stopped reading blocks its writer until the deadline
+// expires, and Close has to outlast that rather than step over it.
+func TestClosingTheServerWaitsForTheWritersItTerminated(t *testing.T) {
+	serverWaitForWriters(t, 0, "before this test dialled anything")
+
+	f := newServerFixture(t, joaju.ServerConfig{
+		// Everything below fits, so nothing is dropped for falling behind:
+		// what stops the writer here is the client, not the queue.
+		OutboundQueue: 4096,
+		WriteTimeout:  500 * time.Millisecond,
+		PingInterval:  time.Minute,
+		PongTimeout:   2 * time.Minute,
+	})
+
+	conn := serverOpenOne(t, f)
+	defer func() { _ = conn.Close() }()
+
+	handed := f.protocol.connections()
+	if len(handed) != 1 {
+		t.Fatalf("the protocol was handed %d sockets, want one", len(handed))
+	}
+
+	// The client read its first frame and stops there, so the bytes below fill
+	// the socket and leave the writer blocked inside a write.
+	frame := bytes.Repeat([]byte("x"), serverBackpressureFrame)
+	for i := range 512 {
+		if err := handed[0].Send(context.Background(), frame); err != nil {
+			t.Fatalf("queueing frame %d on a queue of 4096 = %v", i, err)
+		}
+	}
+
+	if running := serverWriters(); running != 1 {
+		t.Fatalf("%d socket writers are running, want the one this test opened: the count is reading the wrong goroutine", running)
+	}
+
+	// A context already done is the other bound: the shutdown gives up waiting
+	// and returns with the writer still stuck, rather than outlasting the
+	// deadline it was given.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.server.Close(cancelled)
+
+	if running := serverWriters(); running != 1 {
+		t.Fatalf("Close waited anyway on a context that was already done: %d socket writers are running, want the one still stuck", running)
+	}
+
+	f.server.Close(context.Background())
+
+	if running := serverWriters(); running != 0 {
+		t.Fatalf("Close returned with %d socket writers still running, so the close frames it asked for had not gone out", running)
+	}
+}
+
+// Closing the server twice ends each socket once.
+//
+// A process that catches two signals closes twice, and the second call has to
+// be one that returns: not a second close frame, and not a second event on
+// whatever is counting.
+func TestClosingTheServerTwiceEndsEachSocketOnce(t *testing.T) {
+	observer := newServerCloseObserver()
+	f := newServerFixture(t, joaju.ServerConfig{Observer: observer})
+
+	conn := serverOpenOne(t, f)
+	defer func() { _ = conn.Close() }()
+
+	f.server.Close(context.Background())
+	f.server.Close(context.Background())
+
+	closed := serverCloseFrame(t, conn)
+	if closed.Code != ws.CloseGoingAway || closed.Reason != joaju.ReasonShutdown {
+		t.Fatalf("the client was told %d %q, want %d %q", closed.Code, closed.Reason, ws.CloseGoingAway, joaju.ReasonShutdown)
+	}
+
+	if ended := observer.waitForClose(t, "the server was closed twice"); ended.reason != joaju.ReasonShutdown {
+		t.Fatalf("the Observer was told %q, want %q", ended.reason, joaju.ReasonShutdown)
+	}
+
+	select {
+	case extra := <-observer.closes:
+		t.Fatalf("a second close was announced, as %q: a socket ends once however often the server is closed", extra.reason)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

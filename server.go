@@ -627,8 +627,29 @@ func registryTenant(g auth.Grant) (string, error) {
 	return tenant, nil
 }
 
-// Close terminates every socket this server holds. It is what a shutdown calls,
-// and it takes no Grant because it crosses every tenant on purpose.
+// Close terminates every socket this server holds and stops what it started.
+// It is what a shutdown calls, and it takes no Grant because it crosses every
+// tenant on purpose.
+//
+// It returns once the close frames have gone out, or once ctx is done,
+// whichever comes first. Waiting is the point: the frame that tells a client
+// why its socket ended is written on that socket's own goroutine, so a Close
+// that returned before those had run would leave the process free to exit and
+// every client to find out from a reset. The wait has a bound of its own even
+// with a ctx that never expires -- a writer blocked on a client that stopped
+// reading ends when [ServerConfig.WriteTimeout] does.
+//
+// A [ServerConfig.Relay] is closed too. Its two fleet subscriptions are
+// goroutines [NewServer] started, so they are this server's to stop, and one
+// process is one server: there is no second server that could still be
+// answering the fleet through it.
+//
+// It is safe to call more than once. A second call finds the sockets already
+// gone and returns, and what it waits for is already finished.
+//
+// The sockets it waits for are the ones it terminated. One that arrives while a
+// shutdown is running is not among them, and it is not this call's to close:
+// the listener is what stops new sockets, and it is closed before this.
 func (s *Server) Close(ctx context.Context) {
 	s.mu.RLock()
 	doomed := make([]*Connection, 0, len(s.conns))
@@ -639,6 +660,28 @@ func (s *Server) Close(ctx context.Context) {
 
 	for _, c := range doomed {
 		_ = s.terminate(ctx, c, causeShutdown)
+	}
+
+	// The relay's subscriptions are goroutines this server started, in
+	// [NewServer], so this is what stops them. A relay left running is a Redis
+	// connection nobody will read from again and a process that does not exit.
+	if s.relay != nil {
+		_ = s.relay.Close()
+	}
+
+	for _, c := range doomed {
+		k, ok := c.sink.(*sink)
+		if !ok {
+			// A Sink this package did not build has a writer of its own, and
+			// whoever supplied it owns waiting for it.
+			continue
+		}
+
+		select {
+		case <-k.finished:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -988,7 +1031,12 @@ type sink struct {
 	conn *ws.Conn
 	out  chan []byte
 	done chan struct{}
-	once sync.Once
+	// finished is closed when this socket's writer has ended and the socket is
+	// shut. It is what a shutdown waits for: the close frame goes out on that
+	// goroutine, so a shutdown that did not wait for it would be polite to
+	// nobody.
+	finished chan struct{}
+	once     sync.Once
 	// cause is why this socket ended. It is written inside once, before done
 	// is closed, and read only after done is closed -- so the goroutine that
 	// puts it in the close frame never races the one that decided it.
@@ -1003,6 +1051,7 @@ func (s *Server) newSink(conn *ws.Conn) *sink {
 		conn:         conn,
 		out:          make(chan []byte, s.outboundQueue),
 		done:         make(chan struct{}),
+		finished:     make(chan struct{}),
 		writeTimeout: s.writeTimeout,
 		pingInterval: s.pingInterval,
 	}
@@ -1082,6 +1131,9 @@ func (k *sink) ended() (closeCause, bool) {
 // JavaScript, which is why the Pusher protocol has a ping of its own for the
 // client to use. Different layers, each with one keepalive.
 func (k *sink) write() {
+	// Last of the three, so that a socket announced as finished is one whose
+	// last frame is written and whose connection is shut.
+	defer close(k.finished)
 	ticker := time.NewTicker(k.pingInterval)
 	defer ticker.Stop()
 	defer func() { _ = k.conn.Close() }()

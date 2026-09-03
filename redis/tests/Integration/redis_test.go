@@ -364,3 +364,92 @@ func copyUntilClosed(to, from net.Conn) {
 	_ = to.Close()
 	_ = from.Close()
 }
+
+// drain empties what a previous wait left buffered.
+//
+// [awaitDelivery] publishes until one copy arrives, so the copies it published
+// on the way are still in flight behind it. Emptying the channel first is what
+// makes the count after it a count of one publish.
+func drain(messages <-chan received, quiet time.Duration) {
+	for {
+		timer := time.NewTimer(quiet)
+		select {
+		case <-messages:
+			timer.Stop()
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// TestASubscriptionThroughAnOutageDeliversOnceAndLeavesNothingBehind is the
+// third decision, and it is about what a recovery must NOT do: come back beside
+// the subscription it replaced.
+//
+// A driver that re-sends its channel set on a new socket without the old one
+// having gone would leave two sockets subscribed to one topic, and every event
+// would arrive twice for the life of the process -- a duplicate that no test of
+// the happy path can see, because both copies are correct on their own.
+//
+// The server is what answers it. PUBLISH replies with the number of sockets it
+// reached, so a subscription left behind is a two where there should be a one,
+// and the count is taken from the server rather than inferred from what
+// arrived.
+func TestASubscriptionThroughAnOutageDeliversOnceAndLeavesNothingBehind(t *testing.T) {
+	addr, prefix := address(t), namespace(t)
+
+	broken := newProxy(t, addr)
+	publisher := bus(t, addr, prefix)
+	subscriber := bus(t, broken.address(), prefix)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	topic := joaju.TopicPrefix + "acme:orders"
+
+	messages, done := listen(ctx, t, subscriber, topic)
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	awaitDelivery(ctx, t, publisher, topic, "before the outage", messages, wait)
+
+	if dropped := broken.dropAll(); dropped == 0 {
+		t.Fatal("the proxy was holding no connection to drop, so the subscriber was not reaching the server through it")
+	}
+
+	awaitDelivery(ctx, t, publisher, topic, "after the outage", messages, wait)
+	drain(messages, 200*time.Millisecond)
+
+	const once = "published once, after the outage"
+	reached, err := publisher.Publish(ctx, topic, once)
+	if err != nil {
+		t.Fatalf("Publish on %s: %v", topic, err)
+	}
+	if reached != 1 {
+		t.Fatalf("the publish after the outage reached %d sockets, want 1: the subscription that was replaced is still attached to the server", reached)
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case got := <-messages:
+		if got.message != once {
+			t.Fatalf("what arrived after the outage was %q, want %q", got.message, once)
+		}
+	case <-timer.C:
+		t.Fatalf("nothing carrying %q arrived on %s within %s", once, topic, wait)
+	}
+
+	second := time.NewTimer(500 * time.Millisecond)
+	defer second.Stop()
+	select {
+	case extra := <-messages:
+		t.Fatalf("%q arrived again as %q: one publish was delivered twice", once, extra.message)
+	case <-second.C:
+	}
+
+	// The subscription this test opened is still the one running, and the
+	// deferred wait above is what says so: it reads what Subscribe answered
+	// after the cancellation, so a goroutine the outage left behind is a wait
+	// that never returns.
+}
