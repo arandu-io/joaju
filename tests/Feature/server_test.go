@@ -1,9 +1,11 @@
 package feature
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -184,6 +186,7 @@ type serverProtocol struct {
 
 	mu       sync.Mutex
 	opened   []joaju.SocketID
+	handed   []*joaju.Connection
 	messages []string
 	closed   []joaju.SocketID
 }
@@ -191,6 +194,7 @@ type serverProtocol struct {
 func (p *serverProtocol) Open(ctx context.Context, conn *joaju.Connection) error {
 	p.mu.Lock()
 	p.opened = append(p.opened, conn.ID())
+	p.handed = append(p.handed, conn)
 	p.mu.Unlock()
 
 	if p.openErr != nil {
@@ -252,6 +256,20 @@ func (p *serverProtocol) sockets() []joaju.SocketID {
 	defer p.mu.Unlock()
 
 	return append([]joaju.SocketID(nil), p.opened...)
+}
+
+// connections is every socket the Protocol was handed, in the order it was
+// handed them.
+//
+// It is what a test that has to write to one particular socket reads: a client
+// that has read the frame Open writes is a client whose connection is already
+// in here, so dialling one at a time and reading that frame is what tells two
+// of them apart.
+func (p *serverProtocol) connections() []*joaju.Connection {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]*joaju.Connection(nil), p.handed...)
 }
 
 func (p *serverProtocol) received() []string {
@@ -936,26 +954,81 @@ func TestServerRefusesASocketTheConnectPolicyRefuses(t *testing.T) {
 	}
 }
 
-// serverLimitObserver records why the sockets it saw ended, so a test can say
-// the refusal still reaches an Observer with the reason it always carried.
-type serverLimitObserver struct {
+// serverClosure is one socket that ended, as an Observer was told about it.
+type serverClosure struct {
+	id     joaju.SocketID
+	reason string
+}
+
+// serverCloseObserver records which sockets ended and why, and announces each
+// one on a channel so that a test waits for a close rather than polling for it.
+//
+// The channel is buffered and the send never blocks: an Observer runs on the
+// path that serves connections, and one that waited for a test to read would be
+// a socket held open by an assertion.
+type serverCloseObserver struct {
 	joaju.NopObserver
 
-	mu      sync.Mutex
-	reasons []string
+	mu    sync.Mutex
+	ended []serverClosure
+
+	closes chan serverClosure
 }
 
-func (o *serverLimitObserver) ConnectionClosed(_ context.Context, _ joaju.SocketID, _, reason string) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.reasons = append(o.reasons, reason)
+func newServerCloseObserver() *serverCloseObserver {
+	return &serverCloseObserver{closes: make(chan serverClosure, 16)}
 }
 
-func (o *serverLimitObserver) closed() []string {
+func (o *serverCloseObserver) ConnectionClosed(_ context.Context, id joaju.SocketID, _, reason string) {
+	one := serverClosure{id: id, reason: reason}
+
+	o.mu.Lock()
+	o.ended = append(o.ended, one)
+	o.mu.Unlock()
+
+	select {
+	case o.closes <- one:
+	default:
+	}
+}
+
+func (o *serverCloseObserver) closed() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	return append([]string(nil), o.reasons...)
+	reasons := make([]string, 0, len(o.ended))
+	for _, one := range o.ended {
+		reasons = append(reasons, one.reason)
+	}
+
+	return reasons
+}
+
+func (o *serverCloseObserver) sockets() []joaju.SocketID {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	ids := make([]joaju.SocketID, 0, len(o.ended))
+	for _, one := range o.ended {
+		ids = append(ids, one.id)
+	}
+
+	return ids
+}
+
+// waitForClose answers the next socket the Observer was told about, and fails
+// the test rather than hanging when none arrives.
+func (o *serverCloseObserver) waitForClose(t *testing.T, what string) serverClosure {
+	t.Helper()
+
+	select {
+	case one := <-o.closes:
+		return one
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no socket was reported closed after %s", what)
+	}
+
+	return serverClosure{}
 }
 
 // A socket refused because the tenant is full is told 4004, and told it before
@@ -965,7 +1038,7 @@ func (o *serverLimitObserver) closed() []string {
 // Pusher client does about a dropped network is dial again -- so a tenant at
 // its limit would be reconnected to for as long as it stayed there.
 func TestServerTellsARefusedSocketItIsOverQuotaBeforeClosingIt(t *testing.T) {
-	observer := &serverLimitObserver{}
+	observer := newServerCloseObserver()
 	f := newServerFixture(t, joaju.ServerConfig{MaxConnections: 1, Observer: observer})
 
 	held, _, err := f.dial(t, "http://"+f.host(t))
@@ -1196,4 +1269,156 @@ func TestServerLeavesASocketUnderItsRateLimitAlone(t *testing.T) {
 	if errors.As(err, &closed) {
 		t.Fatalf("a socket under its limit was closed: %v", closed)
 	}
+}
+
+// The two sizes of the slow-client proof below.
+//
+// serverBackpressureFrame is large so that the loop that fills the queue is
+// short: what a socket absorbs before a write blocks is the kernel's send
+// buffer plus the peer's receive window, and neither of those is this test's to
+// set. serverBackpressureAttempts is a bound and not an expectation -- reaching
+// it means nothing was ever refused, which is the failure this test is for.
+const (
+	serverBackpressureFrame    = 64 << 10
+	serverBackpressureAttempts = 4096
+)
+
+// A client that stops reading fills its own outbound queue, and the server
+// closes it rather than waiting for it -- while the client next to it goes on
+// being served.
+//
+// This is what the queue is for. A broadcast walks every subscriber of a
+// channel and queues to each, so a queue that blocked on the slowest of them
+// would stop the channel for everybody -- and the slowest one is often a client
+// that is already gone and whose TCP window has not noticed yet.
+//
+// Nothing here waits for a clock. The queue fills because one client stopped
+// reading, and the socket that fell behind is drained afterwards so that the
+// close it was already given can go out: the write deadline, the ping and the
+// pong timeout are all set past the end of the test on purpose, so that none of
+// them can be what ended the socket.
+func TestAFullOutboundQueueClosesTheSlowSocketAndLeavesTheHealthyOneServing(t *testing.T) {
+	observer := newServerCloseObserver()
+	f := newServerFixture(t, joaju.ServerConfig{
+		Observer: observer,
+		// One frame in flight and one queued. A queue of the default 64 would
+		// need 64 times the bytes below to say the same thing.
+		OutboundQueue: 1,
+		WriteTimeout:  time.Minute,
+		PingInterval:  time.Minute,
+		PongTimeout:   2 * time.Minute,
+	})
+
+	healthy, _, err := f.dial(t, "http://"+f.host(t))
+	if err != nil {
+		t.Fatalf("dialling the healthy client = %v", err)
+	}
+	defer func() { _ = healthy.Close() }()
+	f.skipOpenFrame(t, healthy)
+
+	// Dialled second and read once, so that the order the Protocol was handed
+	// these two is the order they were dialled in.
+	slow, _, err := f.dial(t, "http://"+f.host(t))
+	if err != nil {
+		t.Fatalf("dialling the slow client = %v", err)
+	}
+	defer func() { _ = slow.Close() }()
+	f.skipOpenFrame(t, slow)
+
+	handed := f.protocol.connections()
+	if len(handed) != 2 {
+		t.Fatalf("the protocol was handed %d sockets, want the healthy one and the slow one", len(handed))
+	}
+	healthyConn, slowConn := handed[0], handed[1]
+
+	// The fill and the healthy client's traffic run at once, so that what is
+	// proved is isolation and not merely order.
+	filled := make(chan error, 1)
+	go func() {
+		frame := bytes.Repeat([]byte("x"), serverBackpressureFrame)
+		for range serverBackpressureAttempts {
+			if err := slowConn.Send(context.Background(), frame); err != nil {
+				filled <- err
+
+				return
+			}
+		}
+		filled <- nil
+	}()
+
+	// The healthy socket is asked for one frame at a time and answers each
+	// before the next is sent, so its own queue never holds more than one: what
+	// this proves is delivery while the other socket is drowning, not buffering.
+	for i := range 8 {
+		want := fmt.Sprintf("healthy-%d", i)
+		if err := healthyConn.Send(context.Background(), []byte(want)); err != nil {
+			t.Fatalf("sending %s while the slow socket filled = %v: a full queue reached the healthy socket", want, err)
+		}
+		if got := serverReadText(t, healthy); got != want {
+			t.Fatalf("the healthy socket read %q while the slow one filled, want %q", got, want)
+		}
+	}
+
+	dropped := <-filled
+	if dropped == nil {
+		t.Fatalf("%d frames of %d bytes went into a queue of one on a socket nobody was reading and none was refused: the queue waits for the slowest client instead of dropping it",
+			serverBackpressureAttempts, serverBackpressureFrame)
+	}
+	if !errors.Is(dropped, joaju.ErrSocketClosed) {
+		t.Fatalf("the full queue answered %v, want an error wrapping %v", dropped, joaju.ErrSocketClosed)
+	}
+	if !strings.Contains(dropped.Error(), "fell behind") {
+		t.Fatalf("the full queue answered %q, want the answer a full queue gives: the socket ended some other way", dropped)
+	}
+
+	// It was closed and not merely refused one frame. Reading again lets the
+	// write that was blocked finish, so the close the slow socket was already
+	// given goes out -- and it does not save the socket: falling behind is what
+	// closed it, and starting to read is too late.
+	for {
+		_ = slow.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, _, err := slow.ReadMessage(); err != nil {
+			var closed *ws.CloseError
+			if !errors.As(err, &closed) {
+				t.Fatalf("the socket that fell behind ended with %v, want a close frame: it was dropped without being told", err)
+			}
+
+			break
+		}
+	}
+
+	if ended := observer.waitForClose(t, "the slow socket fell behind"); ended.id != slowConn.ID() {
+		t.Fatalf("the socket that ended was %s, want the slow one, %s", ended.id, slowConn.ID())
+	}
+
+	// And the healthy socket is still serving, after the other one was closed
+	// underneath it.
+	const after = "healthy-after"
+	if err := healthyConn.Send(context.Background(), []byte(after)); err != nil {
+		t.Fatalf("sending to the healthy socket after the slow one was closed = %v", err)
+	}
+	if got := serverReadText(t, healthy); got != after {
+		t.Fatalf("the healthy socket read %q after the slow one was closed, want %q", got, after)
+	}
+
+	if ended := observer.sockets(); len(ended) != 1 || ended[0] != slowConn.ID() {
+		t.Fatalf("the sockets that ended were %v, want only the slow one, %s: a full queue took a socket that was not full with it", ended, slowConn.ID())
+	}
+}
+
+// serverReadText reads one text frame, and fails the test rather than hanging
+// when none arrives.
+func serverReadText(t *testing.T, conn *ws.Conn) string {
+	t.Helper()
+
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	kind, message, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("reading a frame = %v", err)
+	}
+	if kind != ws.TextMessage {
+		t.Fatalf("read opcode %d, want a text frame", kind)
+	}
+
+	return string(message)
 }
