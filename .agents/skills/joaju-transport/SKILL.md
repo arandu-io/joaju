@@ -129,8 +129,8 @@ collects the reports and exits non-zero if any case came back as anything but
 - It needs Docker. Nothing else in the repository does; `go build ./...` and
   `go test ./...` neither run it nor need it.
 - Autobahn 18, every case except `12.*` and `13.*`. Those are permessage-deflate
-  — the transport implements the extension and the echo server does not
-  negotiate it, so the two groups would measure nothing.
+  — the transport does not implement the extension and the handshake negotiates
+  none, so the two groups would measure nothing.
 - The case count is checked rather than trusted: `expected_cases=301` at
   `tests/Specification/run.sh:144`. The suite exits zero when it gives up on a
   connection halfway through, and every case it did reach can be green, so a

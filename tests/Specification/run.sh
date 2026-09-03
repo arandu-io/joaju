@@ -19,10 +19,9 @@
 # # The target, and what is excluded
 #
 # Autobahn 18 -- draft 18 is RFC 6455 -- minus groups 12 and 13, which are
-# permessage-deflate. The transport implements that extension and the echo
-# server does not negotiate it, so those groups measure nothing here. Turning
-# EnableCompression on in the echo server is what would bring the two groups
-# into the run.
+# permessage-deflate. The transport does not implement that extension and the
+# handshake negotiates none, so those groups have nothing to measure here and no
+# setting in the echo server would bring them into the run.
 #
 # # Two settings that are not tuning
 #

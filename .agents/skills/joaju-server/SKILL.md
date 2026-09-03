@@ -222,8 +222,8 @@ conversation and not a patch.
 - **The process has no people.** A generic process has no policy about somebody
   else's users. It authenticates the application by its app secret and a browser
   not at all.
-- **No compression negotiated.** The transport implements permessage-deflate and
-  the server does not turn it on.
+- **No compression.** The transport does not implement permessage-deflate and
+  the handshake negotiates no extension, so there is nothing to turn on.
 - **No TLS**, held by a reverse proxy in front. **One application per process**,
   because a Go binary is a process. **No cross-origin socket**, because nothing
   here widens the handshake's origin check.
