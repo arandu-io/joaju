@@ -40,8 +40,8 @@ rather than hiding. The transport was replaced, and the report on disk —
 [`tests/Specification/REPORT.txt`](tests/Specification/REPORT.txt) — was produced
 against the one it replaced. A figure that describes code no longer in the tree
 is worse than no figure. `tests/Specification/run.sh` regenerates it: Autobahn
-TestSuite 18, every case except `12.*` and `13.*`, which is permessage-deflate
-the server does not negotiate.
+TestSuite 18, every case except `12.*` and `13.*`, which exercise the
+permessage-deflate this transport does not implement.
 
 **No path to a channel that a policy did not open.** The server authenticates
 nobody: it reads the subject the framework's middleware put on the request and
@@ -103,11 +103,13 @@ means and what leaving it out means.
   secret and a browser not at all, so a private or presence channel there is
   reached by offering the Pusher subscription signature, which the policy
   recomputes. A mounted server decides in its own policy and ignores it.
-- **No compression negotiated.** The transport implements permessage-deflate and
-  the server does not turn it on, which is why `12.*` and `13.*` are excluded
-  above. Also **no TLS**, held by a reverse proxy in front; **one application per
-  process**; and no cross-origin socket, since nothing here sets the handshake's
-  origin check and an origin allowlist only narrows it further.
+- **No compression.** The transport does not implement permessage-deflate and
+  the handshake negotiates no extension: an offer in the request is ignored and
+  the 101 comes back without `Sec-WebSocket-Extensions`, which is why `12.*` and
+  `13.*` are excluded above and why there is no setting to turn on. Also **no
+  TLS**, held by a reverse proxy in front; **one application per process**; and
+  no cross-origin socket, since nothing here sets the handshake's origin check
+  and an origin allowlist only narrows it further.
 
 ## The rest of Arandu
 

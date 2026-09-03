@@ -72,7 +72,7 @@ missing by accident.
 | a tenant parsed out of a channel name, a path or a header | `NewChannelName(grant, requested)`. The tenant is read off the Grant, and a requested name carrying the separator is refused outright |
 | an exemption for reads — list, count, members, subscribe | none. Subscribing is a read, and there is no exception for reads |
 | an allowed-origins list in configuration | `Handshake.Origin`, weighed by the `ConnectPolicy`. `ws.Upgrader` has no `CheckOrigin` field to widen |
-| permessage-deflate, or any compression setting | the transport implements the extension and the server does not negotiate it |
+| permessage-deflate, or any compression setting | nothing. The transport does not implement it, the handshake negotiates no extension, and `Upgrader` has no field that would turn one on |
 | a second broadcast method for a relayed event | `Channel.Broadcast` and `Channel.BroadcastToAll`. Suppressing a re-cache is the relay's business and stays there |
 | a second application multiplexed into one process | one server is one application. `AppID` and `AppKey` are single values, and another app is answered 404 |
 
