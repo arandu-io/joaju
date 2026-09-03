@@ -3,8 +3,11 @@ package ws
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -320,5 +323,110 @@ func TestWriteAcceptStripsALineBreakFromAHeaderValue(t *testing.T) {
 
 	if strings.Contains(written.String(), "\r\nX-Injected") {
 		t.Fatal("a header value split the response")
+	}
+}
+
+// TestUpgradeDoesNotNegotiateAnOfferedExtension is the offer arriving from the
+// other side: a client asks for permessage-deflate and the 101 comes back
+// without it, which is how RFC 6455 section 9.1 says an extension is declined.
+//
+// Upgrade never reads Sec-WebSocket-Extensions, so there is no branch to get
+// wrong. What is pinned here is the consequence: a socket accepted by this
+// server carries no compressed frame, and every payload may be read as it
+// arrived.
+func TestUpgradeDoesNotNegotiateAnOfferedExtension(t *testing.T) {
+	server := echoServer(t)
+
+	header := http.Header{"Sec-WebSocket-Extensions": []string{"permessage-deflate; client_max_window_bits"}}
+	conn, response, err := DefaultDialer.Dial(socketURL(server), header)
+	if err != nil {
+		t.Fatalf("dialling with an extension offer = %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("the offer changed the handshake to %d, want %d", response.StatusCode, http.StatusSwitchingProtocols)
+	}
+	if got := response.Header.Get("Sec-WebSocket-Extensions"); got != "" {
+		t.Fatalf("the 101 answered the offer with %q, and nothing here can speak an extension", got)
+	}
+
+	if err := conn.WriteMessage(TextMessage, []byte("o compilador")); err != nil {
+		t.Fatalf("writing = %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	kind, got, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("reading = %v", err)
+	}
+	if kind != TextMessage || string(got) != "o compilador" {
+		t.Fatalf("the echo came back as opcode %d %q", kind, got)
+	}
+}
+
+// TestNoDocumentClaimsAnExtensionTheHandshakeRefuses walks the repository and
+// fails when a file says this transport implements, supports, negotiates or
+// enables a websocket extension.
+//
+// It is checked rather than promised because the claim outlived the code once:
+// the documents went on describing a transport that had already been replaced,
+// one of them naming a setting that left with it, and a reader who believed
+// them went looking for a switch that does not exist.
+//
+// The phrases are assembled from a verb and a subject instead of being written
+// out, so this file is read like every other one and needs no exemption. Every
+// verb is the third-person form on purpose: denying the claim drops the -s --
+// "does not implement permessage-deflate" -- so the list catches the claim
+// without catching its refutation.
+//
+// Every subject names the extension rather than standing in for any of them.
+// "Nothing here negotiates an extension" is a true sentence in this package,
+// and a list that failed on it would be a list somebody turns off.
+//
+// A substring search is not a parser and does not pretend to be. It catches the
+// honest version, which is the one that actually happens.
+func TestNoDocumentClaimsAnExtensionTheHandshakeRefuses(t *testing.T) {
+	var claims []string
+	for _, verb := range []string{"implements", "supports", "negotiates", "enables"} {
+		for _, subject := range []string{
+			"permessage-deflate", "compression",
+			"the extension", "that extension", "this extension",
+		} {
+			claims = append(claims, verb+" "+subject)
+		}
+	}
+
+	// ".." is the whole repository, because the promise is about the repository
+	// and not about a package of it. This file is one directory down.
+	err := filepath.WalkDir("..", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return nil
+		}
+		if strings.Contains(filepath.ToSlash(path), "/.git/") {
+			return nil
+		}
+		switch filepath.Ext(entry.Name()) {
+		case ".md", ".go", ".sh", ".mod", ".txt", ".js", ".yml", ".yaml", ".toml", ".json":
+		default:
+			// Everything left is the fuzz corpus and one image, and neither
+			// carries prose.
+			return nil
+		}
+
+		text, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		body := strings.ToLower(string(text))
+		for _, claim := range claims {
+			if strings.Contains(body, claim) {
+				t.Errorf("%s says the transport %q, and the handshake negotiates none", path, claim)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
