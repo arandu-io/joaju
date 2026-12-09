@@ -30,6 +30,16 @@ const EventCacheMiss = joaju.ProtocolPrefix + "cache_miss"
 // [ClientEvents] exists and why it is off in its zero value.
 const ClientEventPrefix = "client-"
 
+// RequestEventPrefix is the namespace of an event a client sends for the
+// server itself to answer: "server-".
+//
+// It is the second prefix that travels inwards, and the opposite of the first.
+// A client- event is relayed to the other subscribers of a channel and the
+// server never reads it; a server- event names no channel, reaches nobody else,
+// and is the server's to act on and answer -- to the socket that sent it and to
+// no other. [Requests] decides about it, and it is off in its zero value.
+const RequestEventPrefix = "server-"
+
 // ErrorCode is a code from Pusher's error table, sent in the data of
 // [joaju.EventError].
 //
@@ -119,6 +129,9 @@ var (
 	// ErrClientEventsDisabled is 4301: this server does not relay client
 	// events, which is the default. See [ClientEvents].
 	ErrClientEventsDisabled = ProtocolError{Code: CodeRateLimited, Message: "The app does not have client messaging enabled."}
+	// ErrRequestsDisabled is 4301: this server answers no request over the
+	// socket, which is the default. See [Requests].
+	ErrRequestsDisabled = ProtocolError{Code: CodeRateLimited, Message: "The app does not answer requests over the socket."}
 )
 
 // ErrorFrame is the frame a client is sent about any error at all.
@@ -318,12 +331,17 @@ func (f Frame) IsInternal() bool { return strings.HasPrefix(f.Event, joaju.Inter
 // server. See [ClientEvents].
 func (f Frame) IsClientEvent() bool { return strings.HasPrefix(f.Event, ClientEventPrefix) }
 
+// IsRequest reports whether a client sent this for the server itself to
+// answer. See [Requests].
+func (f Frame) IsRequest() bool { return strings.HasPrefix(f.Event, RequestEventPrefix) }
+
 // ClientMaySend is the refusal, if any, of a frame that arrived from a client.
 //
 // It is the whole list of what a socket may say, and it is a closed one:
 //
 //   - pusher:subscribe, pusher:unsubscribe, pusher:ping and pusher:pong;
-//   - anything beginning with client-, which [ClientEvents] then decides about.
+//   - anything beginning with client-, which [ClientEvents] then decides about;
+//   - anything beginning with server-, which [Requests] then decides about.
 //
 // Everything else is [ErrInvalidMessage]. That includes the "pusher_internal:"
 // events, and refusing them is the reason this function exists rather than the
@@ -333,7 +351,7 @@ func (f Frame) IsClientEvent() bool { return strings.HasPrefix(f.Event, ClientEv
 // application event with no prefix at all, which is published over the HTTP
 // route by something holding the credentials, never over a socket by a browser.
 func (f Frame) ClientMaySend() error {
-	if f.IsClientEvent() {
+	if f.IsClientEvent() || f.IsRequest() {
 		return nil
 	}
 

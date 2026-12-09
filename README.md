@@ -60,6 +60,14 @@ CDN, no build step, no `package.json` anywhere in the repository. It honours the
 jitter and resubscribes what it held, and fetches authorization for private and
 presence channels the way the protocol defines.
 
+**Requests the server answers on the socket.** A frame whose event begins with
+`server-` is not relayed: `pusher.Requests` asks a `RequestPolicy` about it,
+for the `Answer` action, and hands the Grant it issues to the application's
+`Responder`, whose `Reply` goes back to the socket that asked and to nobody
+else. A device that keeps a socket open — a phone sending what it read — then
+asks and is answered over it instead of paying an HTTP request per message.
+Off unless both halves are given; with them off a `server-` frame is told 4301.
+
 **Broadcast that crosses instances.** A `Relay` hands the fleet an event this
 instance has already delivered, and the four metrics routes ask the others and
 add up what answers in time; a bus it cannot reach degrades to this process

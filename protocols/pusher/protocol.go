@@ -94,6 +94,12 @@ type PusherConfig struct {
 	// default; [ClientEvents] is where the reason is written down.
 	ClientEvents ClientEvents
 
+	// Requests is what answers a server- frame: the policy asked about each one
+	// and the application's [joaju.Responder]. Its zero value answers none, and
+	// the client is told [ErrRequestsDisabled]; [Requests] is where the reason
+	// is written down.
+	Requests Requests
+
 	// MaxChannelsPerConnection is how many channels ONE SOCKET may be on. Zero
 	// means [DefaultMaxChannelsPerConnection]; a negative number means no
 	// limit, and saying so takes writing -1 rather than leaving a field out.
@@ -172,6 +178,7 @@ func NewPusher(broker joaju.Broker, subscribe joaju.SubscriptionPolicy, cfg Push
 		broker:      broker,
 		subscribe:   subscribe,
 		events:      cfg.ClientEvents,
+		requests:    cfg.Requests,
 		timeout:     cfg.ActivityTimeout,
 		maxChannels: cfg.MaxChannelsPerConnection,
 		observer:    cfg.Observer,
@@ -231,6 +238,7 @@ type pusher struct {
 	broker    joaju.Broker
 	subscribe joaju.SubscriptionPolicy
 	events    ClientEvents
+	requests  Requests
 	timeout   time.Duration
 	// maxChannels is never zero: [NewPusher] fills in
 	// [DefaultMaxChannelsPerConnection], and a negative number is a deployment
@@ -297,6 +305,8 @@ func (p *pusher) Message(ctx context.Context, conn *joaju.Connection, message []
 	switch {
 	case f.IsClientEvent():
 		err = p.whisper(ctx, conn, f)
+	case f.IsRequest():
+		err = p.answer(ctx, conn, f)
 	case f.Event == joaju.EventSubscribe:
 		err = p.join(ctx, conn, f)
 	case f.Event == joaju.EventUnsubscribe:

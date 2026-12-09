@@ -693,6 +693,81 @@ type Operation struct {
 // the [ConnectPolicy].
 type OperationPolicy = auth.Policy[Operation]
 
+// Answer is the auth.Action the Grant behind a [Request] is issued for: one
+// frame a client sent for the server itself to act on and answer, on the
+// socket it arrived on.
+//
+// It is a decision of its own, apart from [Connect] and from
+// broadcasting.ChannelJoin, because it is a third question. Holding a socket
+// says who is there, hearing a channel says what they may read, and this says
+// what they may ask the application to do -- a write, as often as not, which
+// neither of the other two ever was. A policy that answered all three would
+// let whoever may connect write.
+const Answer auth.Action = "joaju.answer"
+
+// Request is what a [RequestPolicy] decides about: one frame a client sent for
+// the server to answer, rather than to relay.
+//
+// It names no channel. A request is about the socket that sent it and its
+// answer goes back to that socket alone, so there is nobody else on the line to
+// decide about -- which is the whole difference from a client event, whose
+// payload reaches every other subscriber of a channel.
+//
+// The tenant is not here either. It is on the Grant the policy issues, read off
+// the [Connection]'s, and a payload that names one names nothing.
+type Request struct {
+	// Event is the frame's event name, prefix included.
+	Event string
+	// Data is the payload exactly as the client sent it, decoded from the
+	// protocol's string-containing-JSON once and never read by this package.
+	// It came from the client: a policy or a [Responder] that reads an id out
+	// of it reads a claim, and checks it against the subject.
+	Data json.RawMessage
+	// Socket is which of the subject's connections asked.
+	Socket SocketID
+}
+
+// RequestPolicy decides whether a subject may ask the server something over
+// its socket. Its Grant is issued for [Answer], and a [Responder] is never
+// called without one.
+type RequestPolicy = auth.Policy[Request]
+
+// Reply is what a [Responder] answers a [Request] with: one event, sent to the
+// socket that asked and to nobody else.
+//
+// An empty Event sends nothing, which is how a responder that only acts says
+// so. Event may not be in [ProtocolPrefix] or [InternalPrefix]: those are the
+// protocol's own frames, and a responder able to send pusher_internal:
+// member_added is one able to invent the members of a channel.
+type Reply struct {
+	Event string
+	// Data is the payload, encoded by the protocol the way every other frame's
+	// is.
+	Data json.RawMessage
+}
+
+// Responder is the application's half of a [Request]: what is done about it,
+// and what the sender is told.
+//
+// g is the Grant a [RequestPolicy] issued for [Answer], in the connection's
+// tenant. It is in the signature for the reason [Channel.Subscribe] takes one:
+// a request the policy never saw is a write nobody decided anyone could make,
+// and a Grant in the signature is how the compiler asks for the decision.
+//
+// It runs on the goroutine that reads the socket, so the requests of one socket
+// are answered in the order they were sent, and a slow one delays that socket's
+// next frame and nobody else's. A responder that wants them concurrent starts
+// its own goroutine and answers through [Connection.Send].
+//
+// An error is told to the client as the protocol's refusal, with the cause
+// kept for the log: an auth.ErrForbidden becomes the protocol's
+// "unauthorized", anything else its "invalid message". A refusal the client
+// should read and act on -- a limit, a field that failed validation -- is a
+// [Reply], not an error.
+type Responder interface {
+	Respond(ctx context.Context, g auth.Grant, conn *Connection, r Request) (Reply, error)
+}
+
 // SubscriptionPolicy decides whether a client may listen on a channel. Its
 // Grant is issued for broadcasting.ChannelJoin, which hesape/broadcasting
 // already declares for the SSE fanout's half of the same question.
